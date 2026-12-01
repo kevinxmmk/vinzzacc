@@ -2,28 +2,35 @@ package com.vinzzbeatz.studio;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.provider.MediaStore;
 import android.util.Base64;
 import android.view.View;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Toast;
+import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
+import androidx.webkit.WebViewAssetLoader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
@@ -76,13 +83,26 @@ public class MainActivity extends AppCompatActivity {
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
-        settings.setAllowFileAccess(true);
+        settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(true);
         settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
 
         webView.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
-        webView.setWebViewClient(new WebViewClient());
+
+        // Sajikan assets lewat origin https://appassets.androidplatform.net
+        // (bukan file://). Ini yang membuat localStorage, IndexedDB,
+        // Worker (Audio-to-MIDI) dan Web Audio bekerja normal di WebView,
+        // karena file:// punya origin opaque dan penyimpanannya sering gagal.
+        final WebViewAssetLoader assetLoader = new WebViewAssetLoader.Builder()
+            .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
+            .build();
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                return assetLoader.shouldInterceptRequest(request.getUrl());
+            }
+        });
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onShowFileChooser(
@@ -109,10 +129,29 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
-        ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> WindowInsetsCompat.CONSUMED);
+        // Jangan telan insets: terapkan sebagai padding WebView supaya
+        // topbar tidak tertutup notch / gesture bar. Sebelumnya listener
+        // mengembalikan CONSUMED, jadi konten menggambar di bawah status bar.
+        ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
+            Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            return insets;
+        });
+
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (webView != null && webView.canGoBack()) {
+                    webView.goBack();
+                } else {
+                    setEnabled(false);
+                    getOnBackPressedDispatcher().onBackPressed();
+                }
+            }
+        });
 
         enableImmersiveFullScreen();
-        webView.loadUrl("file:///android_asset/index.html");
+        webView.loadUrl("https://appassets.androidplatform.net/assets/index.html");
     }
 
     @Override
@@ -171,16 +210,6 @@ public class MainActivity extends AppCompatActivity {
         decor.setSystemUiVisibility(flags);
     }
 
-    @Override
-    @SuppressWarnings("deprecation")
-    public void onBackPressed() {
-        if (webView != null && webView.canGoBack()) {
-            webView.goBack();
-        } else {
-            super.onBackPressed();
-        }
-    }
-
     public class AndroidBridge {
         @JavascriptInterface
         public void save(String dataUrl, String mime, String fileName) {
@@ -195,30 +224,54 @@ public class MainActivity extends AppCompatActivity {
                 }
                 byte[] bytes = Base64.decode(base64Part, Base64.DEFAULT);
 
-                File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                if (dir != null && !dir.exists()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    dir.mkdirs();
-                }
-                File outFile = new File(dir, fileName);
-                try (OutputStream os = new FileOutputStream(outFile)) {
-                    os.write(bytes);
-                    os.flush();
+                // Android 10+ (scoped storage): tulis lewat MediaStore ke
+                // folder Download. Cara lama (File langsung ke
+                // getExternalStoragePublicDirectory) sudah deprecated dan
+                // bisa gagal di Android 11+.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
+                    values.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                    values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                    Uri uri = getContentResolver().insert(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (uri == null) {
+                        throw new IllegalStateException("MediaStore tidak mengembalikan URI");
+                    }
+                    try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                        if (os == null) {
+                            throw new IllegalStateException("Tidak bisa membuka output stream");
+                        }
+                        os.write(bytes);
+                        os.flush();
+                    }
+                } else {
+                    File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                    if (dir != null && !dir.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        dir.mkdirs();
+                    }
+                    File outFile = new File(dir, fileName);
+                    try (OutputStream os = new FileOutputStream(outFile)) {
+                        os.write(bytes);
+                        os.flush();
+                    }
                 }
 
                 runOnUiThread(() ->
                     Toast.makeText(
                         MainActivity.this,
-                        "Tersimpan: " + outFile.getAbsolutePath(),
+                        "Tersimpan di Download: " + fileName,
                         Toast.LENGTH_SHORT
                     ).show()
                 );
             } catch (Exception e) {
+                String detail = e.getMessage() != null ? e.getMessage() : e.toString();
                 runOnUiThread(() ->
                     Toast.makeText(
                         MainActivity.this,
-                        "Gagal menyimpan file",
-                        Toast.LENGTH_SHORT
+                        "Gagal menyimpan: " + detail,
+                        Toast.LENGTH_LONG
                     ).show()
                 );
             }
